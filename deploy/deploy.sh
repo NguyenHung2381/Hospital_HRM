@@ -19,6 +19,12 @@
 #   4. Lỗi → quay về image :previous + code cũ, ghi nhớ commit lỗi để không
 #      build lại mỗi phút (push commit sửa lỗi, hoặc chạy --force).
 #
+# Image gốc (nginx, node trong các dòng FROM của Dockerfile): mỗi lần deploy,
+# và cứ BASE_CHECK_HOURS giờ (mặc định 6) khi không có commit mới, docker pull
+# bản mới nhất của tag đó. Có bản mới (vd nginx vá lỗi bảo mật) → build lại
+# commit đang chạy theo đúng các bước 3–4 ở trên. Không kéo được (Docker Hub
+# lỗi) → chỉ cảnh báo, dùng bản đang có.
+#
 # Log: journalctl -u hrm-deploy -f
 # ============================================================================
 set -Eeuo pipefail
@@ -31,6 +37,8 @@ BACKUP_DIR="$REPO_DIR/backup"
 KEEP_BACKUPS=10
 FAILED_MARK="$REPO_DIR/.git/hrm-deploy-failed"
 LOCK_FILE="$REPO_DIR/.git/hrm-deploy.lock"
+BASE_MARK="$REPO_DIR/.git/hrm-base-checked"
+BASE_CHECK_HOURS="${BASE_CHECK_HOURS:-6}"
 # Không chạy lại khi deploy: tạo role/DB, tạo bảng, danh mục cài mới, đặt lại sequence
 SKIP_SQL=(000_roles_database.sql 001_init.sql 010_seed_data.sql 900_reset_sequences.sql)
 
@@ -61,6 +69,31 @@ cfg() {
 	printf '%s' "${v:-$2}"
 }
 
+# Image gốc trong các dòng FROM (bỏ tham chiếu tới stage khác: không có : hoặc /)
+base_images() {
+	sed -nE 's/^[[:space:]]*FROM[[:space:]]+(--[^[:space:]]+[[:space:]]+)*([^[:space:]]+).*/\2/Ip' \
+		client/Dockerfile server/Dockerfile | grep -E '[:/]' | sort -u
+}
+
+# docker pull bản mới nhất của từng image gốc. Trả 0 nếu có image đổi bản.
+pull_base_images() {
+	local img before after changed=1
+	touch "$BASE_MARK"
+	while read -r img; do
+		before="$(docker image inspect -f '{{.Id}}' "$img" 2>/dev/null || true)"
+		if ! docker pull -q "$img" >/dev/null 2>&1; then
+			log "⚠ Không kéo được image $img (Docker Hub / mạng?) — dùng bản đang có"
+			continue
+		fi
+		after="$(docker image inspect -f '{{.Id}}' "$img" 2>/dev/null || true)"
+		if [[ "$before" != "$after" ]]; then
+			log "Image gốc $img có bản mới"
+			changed=0
+		fi
+	done < <(base_images)
+	return "$changed"
+}
+
 # ── Pha 1: kiểm tra GitHub, kéo code mới ────────────────────────────────────
 if [[ "${1:-}" != --after-pull ]]; then
 	FORCE=0
@@ -83,10 +116,17 @@ if [[ "${1:-}" != --after-pull ]]; then
 	OLD="$(git rev-parse HEAD)"
 	NEW="$(git rev-parse "origin/$BRANCH")"
 
-	if ((!FORCE)); then
-		[[ "$OLD" != "$NEW" ]] || exit 0
+	BASE=0
+	if [[ "$OLD" == "$NEW" ]] && ((!FORCE)); then
+		# Không có commit mới: cứ BASE_CHECK_HOURS giờ xem image gốc có bản mới
+		# không; có thì build lại commit đang chạy.
+		[[ -z "$(find "$BASE_MARK" -mmin -$((BASE_CHECK_HOURS * 60)) 2>/dev/null)" ]] || exit 0
+		pull_base_images || exit 0
+		BASE=1
+	else
 		# Commit này từng deploy lỗi → chờ commit mới, không build lại mỗi phút
-		if [[ -f $FAILED_MARK && "$(cat "$FAILED_MARK")" == "$NEW" ]]; then exit 0; fi
+		if ((!FORCE)) && [[ -f $FAILED_MARK && "$(cat "$FAILED_MARK")" == "$NEW" ]]; then exit 0; fi
+		pull_base_images || true
 	fi
 
 	if ! git diff --quiet || ! git diff --cached --quiet; then
@@ -98,13 +138,14 @@ if [[ "${1:-}" != --after-pull ]]; then
 
 	# Chạy bản deploy.sh vừa kéo về (commit mới có thể đã sửa chính file này).
 	# fd 9 được giữ qua exec → vẫn giữ khoá.
-	exec bash "$SCRIPT" --after-pull "$OLD" "$NEW" "$FORCE"
+	exec bash "$SCRIPT" --after-pull "$OLD" "$NEW" "$FORCE" "$BASE"
 fi
 
 # ── Pha 2: migrate + build + thay container ─────────────────────────────────
 OLD=$2
 NEW=$3
 FORCE=${4:-0}
+BASE=${5:-0}
 MIGRATED=0
 LAST_DUMP=""
 
@@ -203,7 +244,9 @@ SQL
 	log "✅ Migration xong"
 }
 
-if [[ "$OLD" == "$NEW" ]]; then
+if [[ "$OLD" == "$NEW" ]] && ((BASE)); then
+	log "Build lại $(short "$NEW") với image gốc mới"
+elif [[ "$OLD" == "$NEW" ]]; then
 	log "Deploy lại $(short "$NEW") (--force)"
 else
 	log "Deploy $(short "$OLD") → $(short "$NEW")"
