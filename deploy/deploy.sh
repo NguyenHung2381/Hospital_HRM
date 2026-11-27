@@ -19,11 +19,16 @@
 #   4. Lỗi → quay về image :previous + code cũ, ghi nhớ commit lỗi để không
 #      build lại mỗi phút (push commit sửa lỗi, hoặc chạy --force).
 #
+# Lỗi mạng (GitHub, ghcr.io, Docker Hub, npm chập chờn) khi git fetch, kéo image
+# gốc hay build: thử lại tối đa 3 lần (chờ 15s, 45s). Vẫn lỗi → trả code về bản
+# đang chạy, container không đổi, KHÔNG ghi nhớ commit lỗi → lần chạy sau của
+# timer (1 phút) tự thử lại. Lỗi khác (code, tag image không tồn tại) → bước 4.
+#
 # Image gốc (nginx, node trong các dòng FROM của Dockerfile): mỗi lần deploy,
 # và cứ BASE_CHECK_HOURS giờ (mặc định 6) khi không có commit mới, docker pull
 # bản mới nhất của tag đó. Có bản mới (vd nginx vá lỗi bảo mật) → build lại
-# commit đang chạy theo đúng các bước 3–4 ở trên. Không kéo được (Docker Hub
-# lỗi) → chỉ cảnh báo, dùng bản đang có.
+# commit đang chạy theo đúng các bước 3–4 ở trên. Lần kiểm tra định kỳ không
+# kéo được (registry / mạng lỗi) → chỉ cảnh báo, dùng bản đang có.
 #
 # Log: journalctl -u hrm-deploy -f
 # ============================================================================
@@ -50,6 +55,35 @@ die() {
 	exit 1
 }
 short() { git rev-parse --short "$1" 2>/dev/null || printf '%.7s' "$1"; }
+
+# Thông báo lỗi do mạng (git, docker/BuildKit, npm, registry quá tải)
+NET_ERR='dial tcp|no route to host|network is unreachable|connection (refused|reset|timed out)|i/o timeout|TLS handshake timeout|Could not resolve|Could not connect|Failed to connect|Temporary failure in name resolution|failed to do request|unexpected EOF|EAI_AGAIN|ETIMEDOUT|ECONNRESET|ECONNREFUSED|ENOTFOUND|ENETUNREACH|socket hang up|502 Bad Gateway|503 Service Unavailable|504 Gateway Time|toomanyrequests'
+
+# Chạy lệnh (in output ra log). Lỗi do mạng → thử lại, tối đa 3 lần (chờ 15s, 45s).
+# Trả về 0: thành công · 1: lỗi khác (code / cấu hình) · 2: vẫn lỗi mạng sau 3 lần.
+net_retry() {
+	local desc=$1 out n=1 delay=15
+	shift
+	out="$(mktemp)"
+	while :; do
+		if "$@" 2>&1 | tee "$out"; then
+			rm -f "$out"
+			return 0
+		fi
+		if ! grep -qiE "$NET_ERR" "$out"; then
+			rm -f "$out"
+			return 1
+		fi
+		if ((n >= 3)); then
+			rm -f "$out"
+			return 2
+		fi
+		log "⚠ $desc lỗi mạng (lần $n/3) — thử lại sau ${delay}s"
+		sleep "$delay"
+		n=$((n + 1))
+		delay=$((delay * 3))
+	done
+}
 
 # Đọc KEY=value trong file env (bỏ comment cuối dòng, dấu nháy bao ngoài).
 env_get() {
@@ -112,7 +146,8 @@ if [[ "${1:-}" != --after-pull ]]; then
 
 	[[ "$(git symbolic-ref --short -q HEAD || true)" == "$BRANCH" ]] ||
 		die "Thư mục dự án không ở nhánh $BRANCH (git checkout $BRANCH)"
-	git fetch --quiet origin "$BRANCH" || die "git fetch lỗi — kiểm tra mạng / quyền truy cập repo"
+	net_retry "git fetch" git fetch --quiet origin "$BRANCH" ||
+		die "git fetch lỗi — kiểm tra mạng / quyền truy cập repo"
 	OLD="$(git rev-parse HEAD)"
 	NEW="$(git rev-parse "origin/$BRANCH")"
 
@@ -126,7 +161,7 @@ if [[ "${1:-}" != --after-pull ]]; then
 	else
 		# Commit này từng deploy lỗi → chờ commit mới, không build lại mỗi phút
 		if ((!FORCE)) && [[ -f $FAILED_MARK && "$(cat "$FAILED_MARK")" == "$NEW" ]]; then exit 0; fi
-		pull_base_images || true
+		# Image gốc được kéo ở pha 2, theo Dockerfile của commit mới
 	fi
 
 	if ! git diff --quiet || ! git diff --cached --quiet; then
@@ -156,6 +191,23 @@ early_fail() {
 	trap - ERR
 	git reset --hard -q "$OLD" || true
 	log "❌ $* — đã trả code về $(short "$OLD"), container không đổi" >&2
+	exit 1
+}
+# Lỗi mạng sau khi đã thử lại: như early_fail, và trả tag image về bản đang chạy
+# (build có thể đã gắn tag :latest cho 1 image mới). Không ghi FAILED_MARK →
+# lần chạy sau của timer thử lại.
+net_fail() {
+	trap - ERR
+	local img
+	git reset --hard -q "$OLD" || true
+	for img in "${IMAGES[@]}"; do
+		if docker image inspect "${img%:*}:previous" >/dev/null 2>&1; then
+			docker tag "${img%:*}:previous" "$img" || true
+		fi
+	done
+	# Build lại vì image gốc mới: xoá mốc kiểm tra để lần sau thử lại ngay
+	if ((BASE)); then rm -f "$BASE_MARK"; fi
+	log "❌ $* — đã trả code về $(short "$OLD"), container không đổi; lần chạy sau sẽ thử lại" >&2
 	exit 1
 }
 die() { early_fail "$*"; }
@@ -253,12 +305,28 @@ else
 	git log --oneline --no-decorate "$OLD..$NEW" | sed 's/^/    /' || true
 fi
 
+# Kéo image gốc (theo Dockerfile của commit mới) trước khi migrate/build, để lỗi
+# mạng không làm migration chạy dở. Tag không tồn tại → lỗi code → quay về.
+log "Kéo image gốc..."
+while read -r img; do
+	rc=0
+	net_retry "docker pull $img" docker pull -q "$img" || rc=$?
+	if ((rc == 2)); then net_fail "Không kéo được image $img (lỗi mạng, đã thử 3 lần)"; fi
+	if ((rc)); then die "Không kéo được image $img (sai tên/tag?)"; fi
+done < <(base_images)
+
 if ((FORCE)) || ! git diff --quiet "$OLD" "$NEW" -- server/db/postgres; then
 	run_migrations
 fi
 
-log "Build image + thay container (chờ healthcheck)..."
-"${COMPOSE[@]}" up -d --build --remove-orphans --wait --wait-timeout 300
+log "Build image..."
+rc=0
+net_retry "Build image" "${COMPOSE[@]}" build || rc=$?
+if ((rc == 2)); then net_fail "Build image lỗi mạng (đã thử 3 lần)"; fi
+if ((rc)); then die "Build image lỗi"; fi
+
+log "Thay container (chờ healthcheck)..."
+"${COMPOSE[@]}" up -d --remove-orphans --wait --wait-timeout 300
 
 bind="$(env_get "$REPO_DIR/.env" WEB_BIND)"
 if [[ -z $bind || $bind == 0.0.0.0 ]]; then bind=127.0.0.1; fi
