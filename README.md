@@ -309,7 +309,7 @@ Mỗi lần deploy:
 3. Tag image đang chạy thành `:previous`, build + thay container, chờ healthcheck, gọi thử trang web.
 4. Lỗi → trả về image `:previous` và code cũ trong vài giây; commit lỗi được ghi nhớ, không build lại mỗi phút. Push commit sửa lỗi là deploy tiếp. Migration DB đã chạy thì không tự hoàn tác (có backup ở bước 2).
 
-Image gốc (`nginxinc/nginx-unprivileged:stable-alpine`, `node:22-alpine` trong các dòng `FROM`) được `docker pull` mỗi lần deploy, và cứ 6 giờ một lần khi không có commit mới (đổi bằng biến `BASE_CHECK_HOURS`). Có bản mới, vd nginx vá lỗi bảo mật, thì build lại commit đang chạy theo bước 3–4, không cần push gì. Không kéo được (Docker Hub lỗi) thì chỉ ghi cảnh báo vào log.
+Image gốc (`ghcr.io/nginx/nginx-unprivileged:1.31.9-alpine`, `node:26-alpine` trong các dòng `FROM`) được `docker pull` mỗi lần deploy, và cứ 6 giờ một lần khi không có commit mới (đổi bằng biến `BASE_CHECK_HOURS`). Có bản mới, vd nginx vá lỗi bảo mật, thì build lại commit đang chạy theo bước 3–4, không cần push gì. Không kéo được (Docker Hub lỗi) thì chỉ ghi cảnh báo vào log.
 
 Cài đặt (1 lần, trên máy chủ, sau khi `npm run setup:prod` chạy được):
 
